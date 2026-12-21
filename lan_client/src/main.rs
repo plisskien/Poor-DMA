@@ -1,13 +1,14 @@
 use std::{
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{IpAddr, SocketAddr},
     thread,
     time::{Duration, Instant},
 };
 
-use poor_dma_client::lan_protocol::{
-    DISCOVERY_PORT, PreparedRead, ReadSpan, ReadTarget, Response, SecureChannel, TCP_PORT,
-    create_discovery_request, decode_read_results, verify_discovery_offer,
+use poor_dma_client::{
+    MemoryClient, ReadSpan, ReadTarget,
+    cli::{self, Command},
+    output,
 };
 
 const RED: &str = "";
@@ -15,7 +16,6 @@ const GREEN: &str = "";
 const CYAN: &str = "";
 const RESET: &str = "";
 const DISCOVERY_ROUND: Duration = Duration::from_secs(1);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn main() {
     if let Err(error) = run() {
@@ -28,19 +28,24 @@ fn main() {
 fn run() -> Result<(), String> {
     let (direct, one_shot) = parse_startup_args()?;
 
+    if one_shot.first().is_some_and(|arg| arg.eq_ignore_ascii_case("help")) {
+        print_help();
+        return Ok(());
+    }
+
     print_disconnected("searching for server");
-    let mut channel = connect_loop(direct)?;
+    let mut client = connect_loop(direct)?;
 
     if !one_shot.is_empty() {
         if one_shot[0].eq_ignore_ascii_case("poll") {
-            run_poll(&mut channel, &one_shot)?;
+            run_poll(&mut client, &one_shot)?;
         } else {
-            execute(&mut channel, &one_shot)?;
+            execute(&mut client, &one_shot)?;
         }
         return Ok(());
     }
 
-    println!("Commands use same syntax as poor_dma_server. Type help or exit.");
+    println!("Commands run locally over LAN physical reads. Type help or exit.");
     let stdin = io::stdin();
     loop {
         print!("poor-dma> ");
@@ -70,13 +75,19 @@ fn run() -> Result<(), String> {
         }
 
         let result = if args[0].eq_ignore_ascii_case("poll") {
-            run_poll(&mut channel, &args)
+            run_poll(&mut client, &args)
         } else {
-            execute(&mut channel, &args)
+            execute(&mut client, &args)
         };
         if let Err(error) = result {
+            if client.is_usable() {
+                eprintln!("{RED}[-] RESPONSE{RESET}");
+                eprintln!("    Status        : ERROR");
+                eprintln!("    Message       : {error}");
+                continue;
+            }
             print_disconnected(&error);
-            channel = connect_loop(direct)?;
+            client = connect_loop(direct)?;
             println!("{CYAN}[i] RECONNECT{RESET}");
             println!("    Status        : RESTORED");
             println!("    Retry         : previous command was not retried");
@@ -107,169 +118,149 @@ fn parse_server_address(value: &str) -> Result<SocketAddr, String> {
     let ip = value
         .parse::<IpAddr>()
         .map_err(|_| format!("invalid server address: {value}"))?;
-    Ok(SocketAddr::new(ip, TCP_PORT))
+    Ok(SocketAddr::new(ip, poor_dma_client::lan_protocol::TCP_PORT))
 }
 
-fn connect_loop(direct: Option<SocketAddr>) -> Result<SecureChannel, String> {
+fn connect_loop(direct: Option<SocketAddr>) -> Result<MemoryClient, String> {
     loop {
-        if direct.is_none() {
-            let localhost = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), TCP_PORT);
-            if let Ok(stream) = TcpStream::connect_timeout(&localhost, Duration::from_millis(150))
-                && let Ok(channel) = SecureChannel::connect(stream)
-            {
-                println!("\r{GREEN}[+] CONNECTION{RESET}                                      ");
-                println!("    Status        : CONNECTED");
-                println!("    Server        : {localhost}");
-                println!("    Transport     : persistent TCP");
-                return Ok(channel);
-            }
-        }
-
-        let address = match direct {
-            Some(address) => address,
-            None => match discover() {
-                Ok(address) => address,
-                Err(error) => {
-                    print!("\r{RED}[-] CONNECTION{RESET} status=DISCONNECTED reason={error:<60}");
-                    let _ = io::stdout().flush();
-                    continue;
-                }
-            },
+        let result = match direct {
+            Some(address) => MemoryClient::connect(address),
+            None => MemoryClient::connect_discovered(),
         };
-
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-            .map_err(|error| format!("connect {address}: {error}"))
-            .and_then(SecureChannel::connect)
-        {
-            Ok(channel) => {
+        match result {
+            Ok(client) => {
                 println!("\r{GREEN}[+] CONNECTION{RESET}                                      ");
                 println!("    Status        : CONNECTED");
-                println!("    Server        : {address}");
+                println!("    Server        : {}", client.peer());
                 println!("    Transport     : persistent TCP");
-                return Ok(channel);
+                println!("    Target build  : {}", client.info().build);
+                return Ok(client);
             }
             Err(error) => {
-                print_disconnected(&error);
+                if error.starts_with("unsupported target Windows build") {
+                    return Err(error);
+                }
+                print!("\r{RED}[-] CONNECTION{RESET} status=DISCONNECTED reason={error:<60}");
+                let _ = io::stdout().flush();
                 thread::sleep(DISCOVERY_ROUND);
             }
         }
     }
 }
 
-fn discovery_targets() -> Vec<SocketAddr> {
-    let mut targets = vec![
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DISCOVERY_PORT),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DISCOVERY_PORT),
-    ];
-    if let Ok(probe) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-        for probe_target in ["8.8.8.8:80", "192.168.1.1:80", "10.0.0.1:80"] {
-            if probe.connect(probe_target).is_ok() {
-                if let Ok(local) = probe.local_addr() {
-                    if let IpAddr::V4(ipv4) = local.ip() {
-                        if !ipv4.is_loopback() && !ipv4.is_unspecified() {
-                            let octets = ipv4.octets();
-                            let subnet_bcast = SocketAddr::new(
-                                IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], 255)),
-                                DISCOVERY_PORT,
-                            );
-                            if !targets.contains(&subnet_bcast) {
-                                targets.push(subnet_bcast);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    targets
+struct Executed {
+    text: String,
+    data: Vec<u8>,
 }
 
-fn discover() -> Result<SocketAddr, String> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|error| format!("bind discovery socket: {error}"))?;
-    socket
-        .set_broadcast(true)
-        .map_err(|error| format!("enable UDP broadcast: {error}"))?;
-    socket
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .map_err(|error| format!("set discovery timeout: {error}"))?;
-
-    let request = create_discovery_request();
-    let targets = discovery_targets();
-    let deadline = Instant::now() + DISCOVERY_ROUND;
-    let send_interval = Duration::from_millis(150);
-    let mut last_send = Instant::now() - send_interval;
-    let mut packet = [0u8; 256];
-
-    loop {
-        if last_send.elapsed() >= send_interval {
-            for target in &targets {
-                let _ = socket.send_to(&request, target);
-            }
-            last_send = Instant::now();
-        }
-
-        match socket.recv_from(&mut packet) {
-            Ok((size, mut source)) => {
-                if let Some(port) = verify_discovery_offer(&packet[..size], &request) {
-                    source.set_port(port);
-                    return Ok(source);
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::ConnectionReset
-                ) => {}
-            Err(error) => return Err(format!("receive LAN discovery: {error}")),
-        }
-        if Instant::now() >= deadline {
-            return Err("no server offer; retrying".to_string());
-        }
-    }
-}
-
-fn execute(channel: &mut SecureChannel, args: &[String]) -> Result<(), String> {
+fn execute(client: &mut MemoryClient, args: &[String]) -> Result<(), String> {
     println!("{CYAN}[>] REQUEST{RESET}");
     println!("    Command       : {}", args.join(" "));
     let started = Instant::now();
-    let response = request(channel, args)?;
+    let command = cli::parse(args)?;
+    let executed = dispatch(client, command)?;
     let latency = started.elapsed();
-    if response.success {
-        println!("{GREEN}[+] RESPONSE{RESET}");
-        println!("    Status        : OK");
-        println!(
-            "    RTT           : {:.3} ms",
-            latency.as_secs_f64() * 1_000.0
-        );
-        println!("    Text bytes    : {}", response.message.len());
-        println!("    Data bytes    : {}", response.data.len());
-        if !response.message.is_empty() {
-            println!();
-            println!("{}", response.message);
+    println!("{GREEN}[+] RESPONSE{RESET}");
+    println!("    Status        : OK");
+    println!(
+        "    RTT           : {:.3} ms",
+        latency.as_secs_f64() * 1_000.0
+    );
+    println!("    Data bytes    : {}", executed.data.len());
+    if !executed.text.is_empty() {
+        println!();
+        println!("{}", executed.text);
+    }
+    print_data(&executed.data);
+    Ok(())
+}
+
+fn dispatch(client: &mut MemoryClient, command: Command) -> Result<Executed, String> {
+    match command {
+        Command::InspectSystem => {
+            let system = client.inspect_system()?;
+            Ok(Executed {
+                text: output::format_process(&system, None),
+                data: Vec::new(),
+            })
         }
-        print_data(&response.data);
-        Ok(())
-    } else {
-        eprintln!("{RED}[-] RESPONSE{RESET}");
-        eprintln!("    Status        : ERROR");
-        eprintln!(
-            "    RTT           : {:.3} ms",
-            latency.as_secs_f64() * 1_000.0
-        );
-        eprintln!("    Message       : {}", response.message);
-        Ok(())
+        Command::ListProcesses => {
+            let processes = client.list_processes()?;
+            Ok(Executed {
+                text: output::format_processes(&processes),
+                data: Vec::new(),
+            })
+        }
+        Command::Modules { selector } => {
+            let resolved = client.resolve_process(&selector)?;
+            Ok(Executed {
+                text: output::format_process_modules(
+                    &resolved.process,
+                    resolved.dtb,
+                    &resolved.modules,
+                ),
+                data: Vec::new(),
+            })
+        }
+        Command::ProcessBase { selector } => {
+            let resolved = client.resolve_process(&selector)?;
+            let main = resolved
+                .modules
+                .first()
+                .ok_or_else(|| "validated loader list is empty".to_string())?;
+            Ok(Executed {
+                text: output::format_process_modules(&resolved.process, resolved.dtb, [main]),
+                data: Vec::new(),
+            })
+        }
+        Command::ProcessModule {
+            selector,
+            module_name,
+        } => {
+            let resolved = client.resolve_process(&selector)?;
+            let matches = resolved
+                .modules
+                .iter()
+                .filter(|module| module.name.eq_ignore_ascii_case(&module_name))
+                .collect::<Vec<_>>();
+            if matches.is_empty() {
+                return Err(format!(
+                    "module {module_name:?} not found in {}",
+                    resolved.process.image_name
+                ));
+            }
+            Ok(Executed {
+                text: output::format_process_modules(&resolved.process, resolved.dtb, matches),
+                data: Vec::new(),
+            })
+        }
+        Command::FixCr3 { selector } => {
+            let resolved = client.fix_cr3(&selector)?;
+            Ok(Executed {
+                text: output::format_process_modules(
+                    &resolved.process,
+                    resolved.dtb,
+                    &resolved.modules,
+                ),
+                data: Vec::new(),
+            })
+        }
+        Command::ReadKernel { va, size } => {
+            let (text, data) = client.read_kernel_traced(va, size)?;
+            Ok(Executed { text, data })
+        }
+        Command::ReadProcess { selector, va, size } => {
+            let (text, data) = client.read_virtual_traced(Some(&selector), va, size)?;
+            Ok(Executed { text, data })
+        }
+        Command::ReadVirtual { selector, va, size } => {
+            let (text, data) = client.read_virtual_traced(selector.as_ref(), va, size)?;
+            Ok(Executed { text, data })
+        }
     }
 }
 
-fn request(channel: &mut SecureChannel, args: &[String]) -> Result<Response, String> {
-    channel.send_request(args)?;
-    channel.receive_response()
-}
-
-fn run_poll(channel: &mut SecureChannel, args: &[String]) -> Result<(), String> {
+fn run_poll(client: &mut MemoryClient, args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
         return Err(
             "usage: poll [--count N] <process> <va> [size], or poll [--count N] <kernel-va> [size]"
@@ -296,19 +287,22 @@ fn run_poll(channel: &mut SecureChannel, args: &[String]) -> Result<(), String> 
         .filter(|command| !command.is_empty())
         .ok_or_else(|| "poll requires a memory-read command".to_string())?;
     let (target, span) = parse_typed_read(command)?;
-    let read_plan = PreparedRead::new(&target, &[span])?;
 
     println!("{CYAN}[i] POLL WARMUP{RESET}");
     println!("    Command       : {}", command.join(" "));
     println!("    Target        : {target}");
-    let warmup = request_typed_read(channel, &read_plan)?;
-    if !warmup.success {
-        eprintln!("{RED}[-] POLL{RESET}");
-        eprintln!("    Status        : ERROR");
-        eprintln!("    Message       : {}", warmup.message);
-        return Ok(());
-    }
-    let warmup_data = decode_single_read(&warmup)?;
+    let warmup_data = match client.read_scatter(&target, &[span]) {
+        Ok(buffers) => single_buffer(buffers)?,
+        Err(error) => {
+            eprintln!("{RED}[-] POLL{RESET}");
+            eprintln!("    Status        : ERROR");
+            eprintln!("    Message       : {error}");
+            if !client.is_usable() {
+                return Err(error);
+            }
+            return Ok(());
+        }
+    };
 
     println!("{GREEN}[+] POLL{RESET}");
     println!("    Status        : ACTIVE");
@@ -328,15 +322,28 @@ fn run_poll(channel: &mut SecureChannel, args: &[String]) -> Result<(), String> 
             break;
         }
         let request_started = Instant::now();
-        let response = request_typed_read(channel, &read_plan)?;
+        let result = client.read_scatter(&target, &[span]);
         let finished = Instant::now();
-        if !response.success {
-            eprintln!("\n{RED}[-] POLL{RESET}");
-            eprintln!("    Status        : ERROR");
-            eprintln!("    Message       : {}", response.message);
-            break;
-        }
-        let data = decode_single_read(&response)?;
+        let data = match result {
+            Ok(buffers) => match single_buffer(buffers) {
+                Ok(data) => data,
+                Err(error) => {
+                    eprintln!("\n{RED}[-] POLL{RESET}");
+                    eprintln!("    Status        : ERROR");
+                    eprintln!("    Message       : {error}");
+                    break;
+                }
+            },
+            Err(error) => {
+                eprintln!("\n{RED}[-] POLL{RESET}");
+                eprintln!("    Status        : ERROR");
+                eprintln!("    Message       : {error}");
+                if !client.is_usable() {
+                    return Err(error);
+                }
+                break;
+            }
+        };
 
         let rtt = finished.duration_since(request_started);
         rtt_total += rtt;
@@ -381,23 +388,14 @@ fn run_poll(channel: &mut SecureChannel, args: &[String]) -> Result<(), String> 
     Ok(())
 }
 
-fn request_typed_read(
-    channel: &mut SecureChannel,
-    read_plan: &PreparedRead,
-) -> Result<Response, String> {
-    channel.send_prepared_read(read_plan)?;
-    channel.receive_response()
-}
-
-fn decode_single_read(response: &Response) -> Result<Vec<u8>, String> {
-    let mut results = decode_read_results(&response.data)?;
-    if results.len() != 1 {
+fn single_buffer(buffers: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+    if buffers.len() != 1 {
         return Err(format!(
-            "server returned {} results for one typed read",
-            results.len()
+            "expected one result buffer, received {}",
+            buffers.len()
         ));
     }
-    Ok(results.pop().unwrap())
+    Ok(buffers.into_iter().next().unwrap())
 }
 
 fn parse_typed_read(args: &[String]) -> Result<(ReadTarget, ReadSpan), String> {

@@ -15,102 +15,84 @@ use winapi::{
     },
 };
 
-use crate::{
-    driver::Ksld,
-    memory::{PFN_MASK, VirtualMemory, checked_field, is_kernel_address},
-    offsets::Offsets,
-};
+use poor_dma_server::lan_protocol::ServerInfo;
 
-#[derive(Clone, Copy, Debug)]
-pub struct KernelIdentity {
-    pub base: u64,
-    pub size: u64,
-    pub ps_initial_system_process: u64,
-    pub mm_get_virtual_for_physical: u64,
-    pub system_eprocess: u64,
+use crate::driver::Ksld;
+
+// KPROCESS.DirectoryTableBase is 0x28 on every supported x64 build.
+const KPROCESS_DIRECTORY_TABLE_BASE: u64 = 0x28;
+const PFN_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform_id: u32,
+    service_pack: [u16; 128],
 }
 
-pub fn locate_system_process(driver: &Ksld, kernel_dtb: u64) -> Result<KernelIdentity, String> {
-    let base = get_kernel_base_addr()?;
-    let (ps_initial_system_process, size) =
-        get_kernel_export_address(base, b"PsInitialSystemProcess\0")?;
-    let (mm_get_virtual_for_physical, _) =
-        get_kernel_export_address(base, b"MmGetVirtualForPhysical\0")?;
-    let memory = VirtualMemory::new(driver, kernel_dtb)?;
-    let system_eprocess = memory
-        .read_u64(ps_initial_system_process)
-        .or_else(|translation_error| {
-            kernel_read_u64(driver, ps_initial_system_process).map_err(|virtual_error| {
-                format!(
-                    "PsInitialSystemProcess bootstrap failed through CPU CR3 ({translation_error}) and KslD kernel read ({virtual_error})"
-                )
-            })
-        })?;
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(version: *mut RtlOsVersionInfoW) -> i32;
+}
 
-    if !crate::memory::is_kernel_address(system_eprocess) {
+pub fn collect(driver: &Ksld) -> Result<ServerInfo, String> {
+    let build = query_build()?;
+    let cpu = driver.get_cpu_state()?;
+    let kernel_base = get_kernel_base_addr()?;
+    let (ps_initial_system_process, kernel_size) =
+        get_kernel_export_address(kernel_base, b"PsInitialSystemProcess\0")?;
+    let (mm_get_virtual_for_physical, _) =
+        get_kernel_export_address(kernel_base, b"MmGetVirtualForPhysical\0")?;
+
+    let bytes = driver.kernel_read(ps_initial_system_process, 8)?;
+    let system_eprocess = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    if !is_kernel_address(system_eprocess) {
         return Err(format!(
             "PsInitialSystemProcess contained invalid pointer 0x{system_eprocess:X}"
         ));
     }
 
-    Ok(KernelIdentity {
-        base,
-        size,
+    let dtb_address = system_eprocess
+        .checked_add(KPROCESS_DIRECTORY_TABLE_BASE)
+        .ok_or_else(|| "System.DirectoryTableBase address overflow".to_string())?;
+    let dtb_bytes = driver.kernel_read(dtb_address, 8)?;
+    let system_dtb = u64::from_le_bytes(dtb_bytes[..8].try_into().unwrap()) & PFN_MASK;
+    if system_dtb == 0 || system_dtb >= cpu.ram_size {
+        return Err(format!(
+            "System DirectoryTableBase is outside physical RAM: DTB=0x{system_dtb:X}, RAM=0x{:X}",
+            cpu.ram_size
+        ));
+    }
+
+    Ok(ServerInfo {
+        build,
+        cr3: cpu.cr3,
+        ram_size: cpu.ram_size,
+        kernel_base,
+        kernel_size,
         ps_initial_system_process,
         mm_get_virtual_for_physical,
         system_eprocess,
+        system_dtb,
     })
 }
 
-pub fn resolve_system_dtb(
-    driver: &Ksld,
-    bootstrap_dtb: u64,
-    ram_size: u64,
-    system_eprocess: u64,
-    offsets: Offsets,
-) -> Result<u64, String> {
-    let directory_table_base = checked_field(
-        system_eprocess,
-        offsets.kprocess_directory_table_base,
-        "System.KPROCESS.DirectoryTableBase",
-    )?;
-    let dtb = kernel_read_u64(driver, directory_table_base)
-        .or_else(|_| VirtualMemory::new(driver, bootstrap_dtb)?.read_u64(directory_table_base))?
-        & PFN_MASK;
-    if dtb == 0 || dtb >= ram_size {
-        return Err(format!(
-            "System DirectoryTableBase is outside physical RAM: DTB=0x{dtb:X}, RAM=0x{ram_size:X}"
-        ));
+fn query_build() -> Result<u32, String> {
+    let mut version: RtlOsVersionInfoW = unsafe { mem::zeroed() };
+    version.size = mem::size_of::<RtlOsVersionInfoW>() as u32;
+    let status = unsafe { RtlGetVersion(&mut version) };
+    if status < 0 {
+        return Err(format!("RtlGetVersion failed with NTSTATUS 0x{status:08X}"));
     }
-
-    let memory = VirtualMemory::new(driver, dtb)?;
-    let pid = memory.read_u64(checked_field(
-        system_eprocess,
-        offsets.eprocess_unique_process_id,
-        "System.EPROCESS.UniqueProcessId",
-    )?)?;
-    let image = memory.read(
-        checked_field(
-            system_eprocess,
-            offsets.eprocess_image_file_name,
-            "System.EPROCESS.ImageFileName",
-        )?,
-        6,
-    )?;
-    if pid != 4 || !image.starts_with(b"System") {
-        return Err(format!(
-            "System DTB 0x{dtb:X} failed identity validation: PID=0x{pid:X}, image={image:02X?}"
-        ));
-    }
-    Ok(dtb)
+    Ok(version.build)
 }
 
-fn kernel_read_u64(driver: &Ksld, address: u64) -> Result<u64, String> {
-    if !is_kernel_address(address) {
-        return Err(format!("invalid kernel pointer 0x{address:X}"));
-    }
-    let bytes = driver.kernel_read(address, 8)?;
-    Ok(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+fn is_kernel_address(va: u64) -> bool {
+    let upper = va >> 48;
+    va & (1 << 47) != 0 && upper == 0xffff
 }
 
 fn get_kernel_base_addr() -> Result<u64, String> {
@@ -134,7 +116,7 @@ fn get_kernel_base_addr() -> Result<u64, String> {
     let kernel_base = drivers[0] as usize as u64;
     if kernel_base == 0 {
         return Err(
-            "EnumDeviceDrivers returned a null kernel base; Windows 11 24H2/25H2 requires SeDebugPrivilege to be enabled"
+            "EnumDeviceDrivers returned a null kernel base; SeDebugPrivilege must be enabled"
                 .to_string(),
         );
     }

@@ -1,7 +1,5 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use crate::driver::Ksld;
-
 pub const PFN_MASK: u64 = 0x0000_ffff_ffff_f000;
 const LARGE_1G_MASK: u64 = 0x0000_ffff_c000_0000;
 const LARGE_2M_MASK: u64 = 0x0000_ffff_ffe0_0000;
@@ -11,10 +9,20 @@ type PageTablePages = HashMap<u64, Box<[u8; PAGE_SIZE]>>;
 
 const LEAF_TABLE_TTL: std::time::Duration = std::time::Duration::from_millis(250);
 
+pub trait PhysicalReader {
+    fn phys_read(&self, address: u64, size: usize) -> Result<Vec<u8>, String>;
+
+    fn phys_read_scatter(&self, spans: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, String> {
+        spans
+            .iter()
+            .map(|&(address, size)| self.phys_read(address, size))
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct TranslationCache {
     pages: Rc<RefCell<PageTablePages>>,
-
     leaves: Rc<RefCell<PageTablePages>>,
     leaves_filled: Rc<std::cell::Cell<std::time::Instant>>,
 }
@@ -49,19 +57,18 @@ impl TranslationCache {
 }
 
 pub struct VirtualMemory<'a> {
-    driver: &'a Ksld,
+    reader: &'a dyn PhysicalReader,
     dtb: u64,
-    trace: bool,
     upper_page_tables: TranslationCache,
 }
 
 impl<'a> VirtualMemory<'a> {
-    pub fn new(driver: &'a Ksld, dtb: u64) -> Result<Self, String> {
-        Self::new_cached(driver, dtb, TranslationCache::default())
+    pub fn new(reader: &'a dyn PhysicalReader, dtb: u64) -> Result<Self, String> {
+        Self::new_cached(reader, dtb, TranslationCache::default())
     }
 
     pub fn new_cached(
-        driver: &'a Ksld,
+        reader: &'a dyn PhysicalReader,
         dtb: u64,
         upper_page_tables: TranslationCache,
     ) -> Result<Self, String> {
@@ -70,16 +77,10 @@ impl<'a> VirtualMemory<'a> {
             return Err("page-table base is zero".to_string());
         }
         Ok(Self {
-            driver,
+            reader,
             dtb,
-            trace: false,
             upper_page_tables,
         })
-    }
-
-    pub fn traced(mut self, enabled: bool) -> Self {
-        self.trace = enabled;
-        self
     }
 
     pub fn translate(&self, va: u64) -> Result<u64, String> {
@@ -162,16 +163,25 @@ impl<'a> VirtualMemory<'a> {
             offset += chunk;
         }
 
-        let mut output = Vec::with_capacity(size);
-        for (segment_va, pa, segment_size) in segments {
-            if self.trace {
-                println!("[+] VA 0x{segment_va:X} -> PA 0x{pa:X} ({segment_size} bytes)");
-            }
-            let data = self
-                .driver
+        if segments.len() == 1 {
+            let (_, pa, segment_size) = segments[0];
+            return self
+                .reader
                 .phys_read(pa, segment_size)
-                .map_err(|error| format!("physical read failed at PA 0x{pa:X}: {error}"))?;
-            output.extend_from_slice(&data);
+                .map_err(|error| format!("physical read failed at PA 0x{pa:X}: {error}"));
+        }
+
+        let spans = segments
+            .iter()
+            .map(|&(_, pa, segment_size)| (pa, segment_size))
+            .collect::<Vec<_>>();
+        let buffers = self
+            .reader
+            .phys_read_scatter(&spans)
+            .map_err(|error| format!("physical scatter read failed: {error}"))?;
+        let mut output = Vec::with_capacity(size);
+        for buffer in buffers {
+            output.extend_from_slice(&buffer);
         }
         Ok(output)
     }
@@ -205,8 +215,24 @@ impl<'a> VirtualMemory<'a> {
         }
 
         let mut output = vec![0u8; size];
+        let spans = segments
+            .iter()
+            .map(|&(_, pa, segment_size)| (pa, segment_size))
+            .collect::<Vec<_>>();
+        if let Ok(buffers) = self.reader.phys_read_scatter(&spans)
+            && buffers.len() == segments.len()
+        {
+            for ((output_offset, _, segment_size), buffer) in segments.iter().zip(&buffers) {
+                if buffer.len() == *segment_size {
+                    output[*output_offset..*output_offset + *segment_size]
+                        .copy_from_slice(buffer);
+                }
+            }
+            return Ok(output);
+        }
+
         for (output_offset, pa, segment_size) in segments {
-            if let Ok(data) = self.driver.phys_read(pa, segment_size) {
+            if let Ok(data) = self.reader.phys_read(pa, segment_size) {
                 output[output_offset..output_offset + segment_size].copy_from_slice(&data);
                 continue;
             }
@@ -216,7 +242,7 @@ impl<'a> VirtualMemory<'a> {
                 let current_pa = pa + segment_offset as u64;
                 let page_offset = (current_pa & 0xfff) as usize;
                 let chunk = (segment_size - segment_offset).min(PAGE_SIZE - page_offset);
-                if let Ok(data) = self.driver.phys_read(current_pa, chunk) {
+                if let Ok(data) = self.reader.phys_read(current_pa, chunk) {
                     let start = output_offset + segment_offset;
                     output[start..start + chunk].copy_from_slice(&data);
                 }
@@ -253,7 +279,7 @@ impl<'a> VirtualMemory<'a> {
 
         if !page_tables.borrow().contains_key(&table) {
             let page = self
-                .driver
+                .reader
                 .phys_read(table, PAGE_SIZE)
                 .map_err(|error| format!("page-table read failed at PA 0x{table:X}: {error}"))?;
             let page: Box<[u8; PAGE_SIZE]> =

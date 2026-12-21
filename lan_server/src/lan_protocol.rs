@@ -1,5 +1,4 @@
 use std::{
-    fmt,
     io::{Read, Write},
     net::TcpStream,
     sync::atomic::{AtomicU64, Ordering},
@@ -16,55 +15,70 @@ pub const MAX_TOTAL_READ_SIZE: usize = 16 * 1024 * 1024;
 
 const DISCOVER_MAGIC: &[u8; 8] = b"PDMADSC1";
 const OFFER_MAGIC: &[u8; 8] = b"PDMAOFR1";
-const HELLO_MAGIC: &[u8; 8] = b"PDMAHEL1";
-const AUTH_MAGIC: &[u8; 8] = b"PDMAAUT1";
-const ACCEPT_MAGIC: &[u8; 8] = b"PDMAACK1";
+const HELLO_MAGIC: &[u8; 8] = b"PDMAHEL2";
+const AUTH_MAGIC: &[u8; 8] = b"PDMAAUT2";
+const ACCEPT_MAGIC: &[u8; 8] = b"PDMAACK2";
 const DISCOVERY_NONCE_SIZE: usize = 8;
-const REQUEST_COMMAND: u8 = 0;
-const REQUEST_MEMORY_READ: u8 = 1;
-const TARGET_KERNEL: u8 = 0;
-const TARGET_PROCESS_NAME: u8 = 1;
-const TARGET_PROCESS_PID: u8 = 2;
-const MAX_PROCESS_NAME_SIZE: usize = 260;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 static DISCOVERY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReadTarget {
-    Kernel,
-    ProcessName(String),
-    ProcessPid(u32),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub build: u32,
+    pub cr3: u64,
+    pub ram_size: u64,
+    pub kernel_base: u64,
+    pub kernel_size: u64,
+    pub ps_initial_system_process: u64,
+    pub mm_get_virtual_for_physical: u64,
+    pub system_eprocess: u64,
+    pub system_dtb: u64,
 }
 
-impl ReadTarget {
-    pub fn process_name(name: impl Into<String>) -> Result<Self, String> {
-        let name = name.into();
-        if name.is_empty() {
-            return Err("process name cannot be empty".to_string());
+pub const SERVER_INFO_SIZE: usize = 4 + 8 * 8;
+
+impl ServerInfo {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(SERVER_INFO_SIZE);
+        output.extend_from_slice(&self.build.to_be_bytes());
+        for value in [
+            self.cr3,
+            self.ram_size,
+            self.kernel_base,
+            self.kernel_size,
+            self.ps_initial_system_process,
+            self.mm_get_virtual_for_physical,
+            self.system_eprocess,
+            self.system_dtb,
+        ] {
+            output.extend_from_slice(&value.to_be_bytes());
         }
-        if name.len() > MAX_PROCESS_NAME_SIZE {
-            return Err(format!(
-                "process name exceeds {MAX_PROCESS_NAME_SIZE} UTF-8 bytes"
-            ));
-        }
-        Ok(Self::ProcessName(name))
+        output
     }
 
-    pub fn process_pid(pid: u32) -> Result<Self, String> {
-        if pid == 0 {
-            return Err("process PID cannot be zero".to_string());
-        }
-        Ok(Self::ProcessPid(pid))
-    }
-}
-
-impl fmt::Display for ReadTarget {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Kernel => formatter.write_str("kernel"),
-            Self::ProcessName(name) => write!(formatter, "process:{name}"),
-            Self::ProcessPid(pid) => write!(formatter, "pid:{pid}"),
-        }
+    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+        let mut cursor = Cursor::new(payload);
+        let build = cursor.read_u32()?;
+        let cr3 = cursor.read_u64()?;
+        let ram_size = cursor.read_u64()?;
+        let kernel_base = cursor.read_u64()?;
+        let kernel_size = cursor.read_u64()?;
+        let ps_initial_system_process = cursor.read_u64()?;
+        let mm_get_virtual_for_physical = cursor.read_u64()?;
+        let system_eprocess = cursor.read_u64()?;
+        let system_dtb = cursor.read_u64()?;
+        cursor.finish()?;
+        Ok(Self {
+            build,
+            cr3,
+            ram_size,
+            kernel_base,
+            kernel_size,
+            ps_initial_system_process,
+            mm_get_virtual_for_physical,
+            system_eprocess,
+            system_dtb,
+        })
     }
 }
 
@@ -72,25 +86,6 @@ impl fmt::Display for ReadTarget {
 pub struct ReadSpan {
     pub address: u64,
     pub size: u32,
-}
-
-#[derive(Clone, Debug)]
-pub struct PreparedRead {
-    payload: Vec<u8>,
-    result_sizes: Vec<u32>,
-}
-
-impl PreparedRead {
-    pub fn new(target: &ReadTarget, spans: &[ReadSpan]) -> Result<Self, String> {
-        Ok(Self {
-            payload: encode_memory_read_request(target, spans)?,
-            result_sizes: spans.iter().map(|span| span.size).collect(),
-        })
-    }
-
-    pub fn result_sizes(&self) -> &[u32] {
-        &self.result_sizes
-    }
 }
 
 impl ReadSpan {
@@ -105,15 +100,6 @@ impl ReadSpan {
             size: size as u32,
         })
     }
-}
-
-#[derive(Debug)]
-pub enum Request {
-    Command(Vec<String>),
-    MemoryRead {
-        target: ReadTarget,
-        spans: Vec<ReadSpan>,
-    },
 }
 
 #[derive(Debug)]
@@ -203,27 +189,23 @@ impl SecureChannel {
         Ok(Self { stream })
     }
 
-    pub fn send_request(&mut self, args: &[String]) -> Result<(), String> {
-        let payload = encode_command_request(args)?;
+    pub fn send_info(&mut self, info: &ServerInfo) -> Result<(), String> {
+        self.write_frame(&info.encode(), MAX_RESPONSE_SIZE)
+    }
+
+    pub fn receive_info(&mut self) -> Result<ServerInfo, String> {
+        let payload = self.read_frame(MAX_RESPONSE_SIZE)?;
+        ServerInfo::decode(&payload)
+    }
+
+    pub fn send_physical_read(&mut self, spans: &[ReadSpan]) -> Result<(), String> {
+        let payload = encode_physical_read(spans)?;
         self.write_frame(&payload, MAX_REQUEST_SIZE)
     }
 
-    pub fn send_memory_read(
-        &mut self,
-        target: &ReadTarget,
-        spans: &[ReadSpan],
-    ) -> Result<(), String> {
-        let prepared = PreparedRead::new(target, spans)?;
-        self.send_prepared_read(&prepared)
-    }
-
-    pub fn send_prepared_read(&mut self, prepared: &PreparedRead) -> Result<(), String> {
-        self.write_frame(&prepared.payload, MAX_REQUEST_SIZE)
-    }
-
-    pub fn receive_request(&mut self) -> Result<Request, String> {
+    pub fn receive_request(&mut self) -> Result<Vec<ReadSpan>, String> {
         let payload = self.read_frame(MAX_REQUEST_SIZE)?;
-        decode_request(&payload)
+        decode_physical_read(&payload)
     }
 
     pub fn send_response(&mut self, response: &Response) -> Result<(), String> {
@@ -331,7 +313,6 @@ fn clear_timeouts(stream: &TcpStream) -> Result<(), String> {
         .map_err(|error| format!("clear write timeout: {error}"))
 }
 
-
 fn discovery_nonce() -> u64 {
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -340,48 +321,9 @@ fn discovery_nonce() -> u64 {
     clock ^ DISCOVERY_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-fn encode_command_request(args: &[String]) -> Result<Vec<u8>, String> {
-    let count = u16::try_from(args.len()).map_err(|_| "too many command arguments".to_string())?;
-    let mut output = Vec::new();
-    output.push(REQUEST_COMMAND);
-    output.extend_from_slice(&count.to_be_bytes());
-    for argument in args {
-        let bytes = argument.as_bytes();
-        let length = u32::try_from(bytes.len()).map_err(|_| "argument too long".to_string())?;
-        output.extend_from_slice(&length.to_be_bytes());
-        output.extend_from_slice(bytes);
-    }
-    if output.len() > MAX_REQUEST_SIZE {
-        return Err(format!("encoded request exceeds {MAX_REQUEST_SIZE} bytes"));
-    }
-    Ok(output)
-}
-
-fn encode_memory_read_request(target: &ReadTarget, spans: &[ReadSpan]) -> Result<Vec<u8>, String> {
+fn encode_physical_read(spans: &[ReadSpan]) -> Result<Vec<u8>, String> {
     validate_spans(spans)?;
-    let mut output = Vec::with_capacity(4 + spans.len() * 12);
-    output.push(REQUEST_MEMORY_READ);
-    match target {
-        ReadTarget::Kernel => output.push(TARGET_KERNEL),
-        ReadTarget::ProcessName(name) => {
-            let bytes = name.as_bytes();
-            if bytes.is_empty() || bytes.len() > MAX_PROCESS_NAME_SIZE {
-                return Err(format!(
-                    "process name must contain 1 to {MAX_PROCESS_NAME_SIZE} UTF-8 bytes"
-                ));
-            }
-            output.push(TARGET_PROCESS_NAME);
-            output.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-            output.extend_from_slice(bytes);
-        }
-        ReadTarget::ProcessPid(pid) => {
-            if *pid == 0 {
-                return Err("process PID cannot be zero".to_string());
-            }
-            output.push(TARGET_PROCESS_PID);
-            output.extend_from_slice(&pid.to_be_bytes());
-        }
-    }
+    let mut output = Vec::with_capacity(2 + spans.len() * 12);
     output.extend_from_slice(&(spans.len() as u16).to_be_bytes());
     for span in spans {
         output.extend_from_slice(&span.address.to_be_bytes());
@@ -393,51 +335,8 @@ fn encode_memory_read_request(target: &ReadTarget, spans: &[ReadSpan]) -> Result
     Ok(output)
 }
 
-fn decode_request(payload: &[u8]) -> Result<Request, String> {
+fn decode_physical_read(payload: &[u8]) -> Result<Vec<ReadSpan>, String> {
     let mut cursor = Cursor::new(payload);
-    match cursor.read_u8()? {
-        REQUEST_COMMAND => decode_command_request(&mut cursor),
-        REQUEST_MEMORY_READ => decode_memory_read_request(&mut cursor),
-        value => Err(format!("invalid request type {value}")),
-    }
-}
-
-fn decode_command_request(cursor: &mut Cursor<'_>) -> Result<Request, String> {
-    let count = cursor.read_u16()? as usize;
-    let mut args = Vec::with_capacity(count);
-    for _ in 0..count {
-        let length = cursor.read_u32()? as usize;
-        let bytes = cursor.read_bytes(length)?;
-        args.push(
-            String::from_utf8(bytes.to_vec())
-                .map_err(|_| "command argument is not valid UTF-8".to_string())?,
-        );
-    }
-    cursor.finish()?;
-    Ok(Request::Command(args))
-}
-
-fn decode_memory_read_request(cursor: &mut Cursor<'_>) -> Result<Request, String> {
-    let target = match cursor.read_u8()? {
-        TARGET_KERNEL => ReadTarget::Kernel,
-        TARGET_PROCESS_NAME => {
-            let length = cursor.read_u16()? as usize;
-            if length == 0 || length > MAX_PROCESS_NAME_SIZE {
-                return Err(format!("invalid process-name length {length}"));
-            }
-            let name = String::from_utf8(cursor.read_bytes(length)?.to_vec())
-                .map_err(|_| "process name is not valid UTF-8".to_string())?;
-            ReadTarget::ProcessName(name)
-        }
-        TARGET_PROCESS_PID => {
-            let pid = cursor.read_u32()?;
-            if pid == 0 {
-                return Err("process PID cannot be zero".to_string());
-            }
-            ReadTarget::ProcessPid(pid)
-        }
-        value => return Err(format!("invalid memory target type {value}")),
-    };
     let count = cursor.read_u16()? as usize;
     if count == 0 || count > MAX_SCATTER_READS {
         return Err(format!("invalid scatter-read count {count}"));
@@ -451,7 +350,7 @@ fn decode_memory_read_request(cursor: &mut Cursor<'_>) -> Result<Request, String
     }
     cursor.finish()?;
     validate_spans(&spans)?;
-    Ok(Request::MemoryRead { target, spans })
+    Ok(spans)
 }
 
 fn validate_spans(spans: &[ReadSpan]) -> Result<(), String> {

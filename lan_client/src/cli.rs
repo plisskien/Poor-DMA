@@ -3,7 +3,6 @@ use crate::windows::process::ProcessSelector;
 pub const MAX_READ_SIZE: usize = 16 * 1024 * 1024;
 
 pub enum Command {
-    Serve,
     InspectSystem,
     ListProcesses,
     Modules {
@@ -36,26 +35,26 @@ pub enum Command {
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
-    match args.get(1).map(String::as_str) {
-        None => Ok(Command::Serve),
-        Some("system") if args.len() == 2 => Ok(Command::InspectSystem),
-        Some("processes") if args.len() == 2 => Ok(Command::ListProcesses),
-        Some("modules") if args.len() == 3 => Ok(Command::Modules {
-            selector: ProcessSelector::parse(&args[2])?,
+    match args.first().map(String::as_str) {
+        None => Err("no command".to_string()),
+        Some("system") if args.len() == 1 => Ok(Command::InspectSystem),
+        Some("processes") if args.len() == 1 => Ok(Command::ListProcesses),
+        Some("modules") if args.len() == 2 => Ok(Command::Modules {
+            selector: ProcessSelector::parse(&args[1])?,
         }),
-        Some("fixcr3") if args.len() == 3 => Ok(Command::FixCr3 {
-            selector: ProcessSelector::parse(&args[2])?,
+        Some("fixcr3") if args.len() == 2 => Ok(Command::FixCr3 {
+            selector: ProcessSelector::parse(&args[1])?,
         }),
-        Some("read-kernel") if (3..=4).contains(&args.len()) => Ok(Command::ReadKernel {
-            va: parse_number(&args[2], "kernel virtual address")?,
+        Some("read-kernel") if (2..=3).contains(&args.len()) => Ok(Command::ReadKernel {
+            va: parse_number(&args[1], "kernel virtual address")?,
+            size: parse_size(args.get(2))?,
+        }),
+        Some("read-process") if (3..=4).contains(&args.len()) => Ok(Command::ReadProcess {
+            selector: ProcessSelector::parse(&args[1])?,
+            va: parse_number(&args[2], "process virtual address")?,
             size: parse_size(args.get(3))?,
         }),
-        Some("read-process") if (4..=5).contains(&args.len()) => Ok(Command::ReadProcess {
-            selector: ProcessSelector::parse(&args[2])?,
-            va: parse_number(&args[3], "process virtual address")?,
-            size: parse_size(args.get(4))?,
-        }),
-        Some(value) if args.len() == 2 => match parse_number(value, "virtual address") {
+        Some(value) if args.len() == 1 => match parse_number(value, "virtual address") {
             Ok(va) => Ok(Command::ReadVirtual {
                 selector: None,
                 va,
@@ -65,36 +64,36 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 selector: ProcessSelector::parse(value)?,
             }),
         },
-        Some(value) if args.len() == 3 => match parse_number(value, "virtual address") {
+        Some(value) if args.len() == 2 => match parse_number(value, "virtual address") {
             Ok(va) => Ok(Command::ReadVirtual {
                 selector: None,
                 va,
-                size: parse_size(args.get(2))?,
+                size: parse_size(args.get(1))?,
             }),
             Err(_) => {
                 let selector = ProcessSelector::parse(value)?;
-                match parse_number(&args[2], "process virtual address") {
+                match parse_number(&args[1], "process virtual address") {
                     Ok(va) => Ok(Command::ReadVirtual {
                         selector: Some(selector),
                         va,
                         size: 8,
                     }),
-                    Err(_) if args[2].eq_ignore_ascii_case("all") => {
+                    Err(_) if args[1].eq_ignore_ascii_case("all") => {
                         Ok(Command::Modules { selector })
                     }
                     Err(_) => Ok(Command::ProcessModule {
                         selector,
-                        module_name: args[2].clone(),
+                        module_name: args[1].clone(),
                     }),
                 }
             }
         },
-        Some(value) if args.len() == 4 => {
+        Some(value) if args.len() == 3 => {
             let selector = ProcessSelector::parse(value)?;
             Ok(Command::ReadVirtual {
                 selector: Some(selector),
-                va: parse_number(&args[2], "process virtual address")?,
-                size: parse_size(args.get(3))?,
+                va: parse_number(&args[1], "process virtual address")?,
+                size: parse_size(args.get(2))?,
             })
         }
         _ => Err("invalid arguments".to_string()),
@@ -103,7 +102,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 
 pub fn usage(program: &str) {
     eprintln!("Usage:");
-    eprintln!("  {program}                              start LAN read server");
+    eprintln!("  {program} [--server <ip|ip:port>] [command]");
+    eprintln!("  {program}                              interactive shell");
     eprintln!("  {program} system                       inspect System EPROCESS");
     eprintln!("  {program} processes                    list active processes");
     eprintln!("  {program} modules <name|pid:N>         list process modules");
@@ -111,10 +111,11 @@ pub fn usage(program: &str) {
     eprintln!("  {program} <process>                    print main image base");
     eprintln!("  {program} <process> <module>           print named module base");
     eprintln!("  {program} <process> all                print all module bases");
-    eprintln!("  {program} <kernel-va> [size]          kernel virtual read via KslD CPU CR3");
+    eprintln!("  {program} <kernel-va> [size]           kernel virtual read");
     eprintln!("  {program} <process> <va> [size]        auto kernel/process virtual read");
     eprintln!("  {program} read-process <name|pid:N> <va> [size]");
     eprintln!("  {program} read-kernel <va> [size]");
+    eprintln!("  {program} poll [--count N] <read-command>");
 }
 
 fn parse_size(value: Option<&String>) -> Result<usize, String> {

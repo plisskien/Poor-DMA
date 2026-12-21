@@ -1,8 +1,7 @@
 use std::collections::HashSet;
 
 use crate::{
-    driver::Ksld,
-    memory::{PFN_MASK, VirtualMemory, is_kernel_address},
+    memory::{PFN_MASK, PhysicalReader, VirtualMemory, is_kernel_address},
     offsets::Offsets,
 };
 
@@ -17,7 +16,7 @@ const LAST_KERNEL_4GB_BASE: u64 = 0xffff_ffff_0000_0000;
 const PTE_QUALITY_THRESHOLD: usize = 32;
 
 pub fn discover_dtb_candidates(
-    driver: &Ksld,
+    reader: &dyn PhysicalReader,
     system_dtb: u64,
     ram_size: u64,
     mm_get_virtual_for_physical: u64,
@@ -43,9 +42,8 @@ pub fn discover_dtb_candidates(
         return Err("invalid _MMPFN offset profile".to_string());
     }
 
-    let system_memory = VirtualMemory::new(driver, system_dtb)?;
+    let system_memory = VirtualMemory::new(reader, system_dtb)?;
     let mm_pfn_database = locate_mm_pfn_database(
-        driver,
         &system_memory,
         system_dtb,
         mm_get_virtual_for_physical,
@@ -72,7 +70,7 @@ pub fn discover_dtb_candidates(
         mm_pfn_database
     );
     println!(
-        "[+] scanning up to {scan_pfns} _MMPFN entries using System-DTB translation and KslD physical reads"
+        "[+] scanning up to {scan_pfns} _MMPFN entries using System-DTB translation and physical reads"
     );
 
     let mut candidate_set = HashSet::new();
@@ -105,7 +103,7 @@ pub fn discover_dtb_candidates(
                 .checked_mul(PAGE_SIZE)
                 .ok_or_else(|| "candidate DTB overflow".to_string())?;
             if candidate_set.insert(dtb)
-                && let Ok(true) = validate_pml4(driver, dtb, ram_size.saturating_sub(1))
+                && let Ok(true) = validate_pml4(reader, dtb, ram_size.saturating_sub(1))
             {
                 candidates.push(dtb);
             }
@@ -129,7 +127,6 @@ pub fn discover_dtb_candidates(
 }
 
 fn locate_mm_pfn_database(
-    driver: &Ksld,
     system_memory: &VirtualMemory<'_>,
     system_dtb: u64,
     mm_get_virtual_for_physical: u64,
@@ -141,17 +138,10 @@ fn locate_mm_pfn_database(
         ));
     }
 
-    let code = driver
-        .kernel_read(
-            mm_get_virtual_for_physical,
-            MM_GET_VIRTUAL_FOR_PHYSICAL_SCAN_BYTES,
-        )
-        .or_else(|_| {
-            system_memory.read(
-                mm_get_virtual_for_physical,
-                MM_GET_VIRTUAL_FOR_PHYSICAL_SCAN_BYTES,
-            )
-        })?;
+    let code = system_memory.read(
+        mm_get_virtual_for_physical,
+        MM_GET_VIRTUAL_FOR_PHYSICAL_SCAN_BYTES,
+    )?;
     let mut checked = HashSet::new();
 
     for instruction in code.windows(MOV_R64_IMM64_SIZE) {
@@ -261,8 +251,8 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, String> {
     Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-fn validate_pml4(driver: &Ksld, dtb: u64, pa_max: u64) -> Result<bool, String> {
-    let page = driver.phys_read(dtb, PAGE_SIZE as usize)?;
+fn validate_pml4(reader: &dyn PhysicalReader, dtb: u64, pa_max: u64) -> Result<bool, String> {
+    let page = reader.phys_read(dtb, PAGE_SIZE as usize)?;
     let pa_max = pa_max.max(u32::MAX as u64);
     let mut bad_entries = 0usize;
     let mut has_self_reference = false;

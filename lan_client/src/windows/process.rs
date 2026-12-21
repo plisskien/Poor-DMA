@@ -1,8 +1,7 @@
 use std::collections::HashSet;
 
 use crate::{
-    driver::Ksld,
-    memory::{PFN_MASK, VirtualMemory, checked_field, is_kernel_address},
+    memory::{PFN_MASK, PhysicalReader, VirtualMemory, checked_field, is_kernel_address},
     offsets::Offsets,
 };
 
@@ -66,14 +65,14 @@ impl ProcessSelector {
 }
 
 pub fn enumerate_processes(
-    driver: &Ksld,
+    reader: &dyn PhysicalReader,
     kernel_dtb: u64,
     system_eprocess: u64,
     kernel_base: u64,
     kernel_size: u64,
     offsets: Offsets,
 ) -> Result<Vec<ProcessInfo>, String> {
-    let memory = VirtualMemory::new(driver, kernel_dtb)?;
+    let memory = VirtualMemory::new(reader, kernel_dtb)?;
     let kernel_end = kernel_base
         .checked_add(kernel_size)
         .ok_or_else(|| "ntoskrnl virtual-address range overflow".to_string())?;
@@ -96,6 +95,7 @@ pub fn enumerate_processes(
         offsets.list_entry_flink,
         "System.ActiveProcessLinks.Flink",
     )?)?;
+    let mut previous_link = system_link;
     let mut seen_links = HashSet::new();
     let mut processes = vec![system];
     seen_links.insert(system_link);
@@ -118,6 +118,17 @@ pub fn enumerate_processes(
             ));
         }
 
+        let entry = memory
+            .read(current_link, 16)
+            .map_err(|error| format!("ActiveProcessLinks at 0x{current_link:X}: {error}"))?;
+        let next_link = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+        let blink = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+        if blink != previous_link {
+            return Err(format!(
+                "process-list backlink mismatch: node 0x{current_link:X}.Blink = 0x{blink:X}, expected 0x{previous_link:X}"
+            ));
+        }
+
         if (kernel_base..kernel_end).contains(&current_link) {
             if process_list_head.replace(current_link).is_some() {
                 return Err(format!(
@@ -131,27 +142,23 @@ pub fn enumerate_processes(
             processes.push(read_process(&memory, current_eprocess, offsets)?);
         }
 
-        let next_link = memory.read_u64(checked_field(
-            current_link,
-            offsets.list_entry_flink,
-            "ActiveProcessLinks.Flink",
-        )?)?;
         if !is_kernel_address(next_link) || next_link & 7 != 0 {
             return Err(format!(
                 "invalid ActiveProcessLinks.Flink 0x{next_link:X} at 0x{current_link:X}"
             ));
         }
-        let next_blink = memory.read_u64(checked_field(
-            next_link,
-            offsets.list_entry_blink,
-            "next ActiveProcessLinks.Blink",
-        )?)?;
-        if next_blink != current_link {
-            return Err(format!(
-                "process-list backlink mismatch: node 0x{current_link:X} -> 0x{next_link:X}, but next.Blink = 0x{next_blink:X}"
-            ));
-        }
+        previous_link = current_link;
         current_link = next_link;
+    }
+
+    let system_entry = memory
+        .read(system_link, 16)
+        .map_err(|error| format!("System.ActiveProcessLinks at 0x{system_link:X}: {error}"))?;
+    let system_blink = u64::from_le_bytes(system_entry[8..16].try_into().unwrap());
+    if system_blink != previous_link {
+        return Err(format!(
+            "process-list backlink mismatch: System.Blink = 0x{system_blink:X}, expected 0x{previous_link:X}"
+        ));
     }
 
     let process_list_head = process_list_head.ok_or_else(|| {
@@ -160,17 +167,6 @@ pub fn enumerate_processes(
     println!("[+] PsActiveProcessHead VA = 0x{process_list_head:X}");
 
     Ok(processes)
-}
-
-pub fn find_process(
-    processes: &[ProcessInfo],
-    selector: &ProcessSelector,
-) -> Result<ProcessInfo, String> {
-    match find_processes(processes, selector).as_slice() {
-        [] => Err(format!("process not found: {selector:?}")),
-        [process] => Ok(process.clone()),
-        many => Err(ambiguous(many)),
-    }
 }
 
 pub fn find_processes(processes: &[ProcessInfo], selector: &ProcessSelector) -> Vec<ProcessInfo> {
@@ -199,22 +195,19 @@ fn read_process(
         return Err(format!("invalid EPROCESS pointer 0x{eprocess:X}"));
     }
 
-    let pid_raw = memory.read_u64(checked_field(
-        eprocess,
-        offsets.eprocess_unique_process_id,
-        "EPROCESS.UniqueProcessId",
-    )?)?;
+    let data = memory.read(eprocess, eprocess_block_size(offsets)?)?;
+
+    let pid_raw = read_u64_at(
+        &data,
+        offset_usize(offsets.eprocess_unique_process_id, "EPROCESS.UniqueProcessId")?,
+    )?;
     let pid = u32::try_from(pid_raw)
         .map_err(|_| format!("EPROCESS 0x{eprocess:X} has invalid PID 0x{pid_raw:X}"))?;
 
-    let image_bytes = memory.read(
-        checked_field(
-            eprocess,
-            offsets.eprocess_image_file_name,
-            "EPROCESS.ImageFileName",
-        )?,
-        IMAGE_FILE_NAME_LENGTH,
-    )?;
+    let image_offset = offset_usize(offsets.eprocess_image_file_name, "EPROCESS.ImageFileName")?;
+    let image_bytes = data
+        .get(image_offset..image_offset + IMAGE_FILE_NAME_LENGTH)
+        .ok_or_else(|| "short EPROCESS.ImageFileName read".to_string())?;
     let image_end = image_bytes
         .iter()
         .position(|&byte| byte == 0)
@@ -230,26 +223,28 @@ fn read_process(
         ));
     }
 
-    let kernel_dtb = memory.read_u64(checked_field(
-        eprocess,
-        offsets.kprocess_directory_table_base,
-        "KPROCESS.DirectoryTableBase",
-    )?)? & PFN_MASK;
-    let user_dtb = memory.read_u64(checked_field(
-        eprocess,
-        offsets.kprocess_user_directory_table_base,
-        "KPROCESS.UserDirectoryTableBase",
-    )?)? & PFN_MASK;
-    let peb = memory.read_u64(checked_field(
-        eprocess,
-        offsets.eprocess_peb,
-        "EPROCESS.Peb",
-    )?)?;
-    let wow64_process = memory.read_u64(checked_field(
-        eprocess,
-        offsets.eprocess_wow64_process,
-        "EPROCESS.WoW64Process",
-    )?)?;
+    let kernel_dtb = read_u64_at(
+        &data,
+        offset_usize(
+            offsets.kprocess_directory_table_base,
+            "KPROCESS.DirectoryTableBase",
+        )?,
+    )? & PFN_MASK;
+    let user_dtb = read_u64_at(
+        &data,
+        offset_usize(
+            offsets.kprocess_user_directory_table_base,
+            "KPROCESS.UserDirectoryTableBase",
+        )?,
+    )? & PFN_MASK;
+    let peb = read_u64_at(
+        &data,
+        offset_usize(offsets.eprocess_peb, "EPROCESS.Peb")?,
+    )?;
+    let wow64_process = read_u64_at(
+        &data,
+        offset_usize(offsets.eprocess_wow64_process, "EPROCESS.WoW64Process")?,
+    )?;
 
     Ok(ProcessInfo {
         eprocess,
@@ -260,4 +255,42 @@ fn read_process(
         peb,
         wow64_process,
     })
+}
+
+fn eprocess_block_size(offsets: Offsets) -> Result<usize, String> {
+    let mut end = 0u64;
+    for field in [
+        offsets.eprocess_unique_process_id,
+        offsets.kprocess_directory_table_base,
+        offsets.kprocess_user_directory_table_base,
+        offsets.eprocess_peb,
+        offsets.eprocess_wow64_process,
+    ] {
+        end = end.max(
+            field
+                .checked_add(8)
+                .ok_or_else(|| "EPROCESS field offset overflow".to_string())?,
+        );
+    }
+    end = end.max(
+        offsets
+            .eprocess_image_file_name
+            .checked_add(IMAGE_FILE_NAME_LENGTH as u64)
+            .ok_or_else(|| "EPROCESS field offset overflow".to_string())?,
+    );
+    usize::try_from(end).map_err(|_| "EPROCESS block size does not fit usize".to_string())
+}
+
+fn read_u64_at(data: &[u8], offset: usize) -> Result<u64, String> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| "EPROCESS field offset overflow".to_string())?;
+    let bytes = data
+        .get(offset..end)
+        .ok_or_else(|| "short EPROCESS block read".to_string())?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn offset_usize(offset: u64, name: &str) -> Result<usize, String> {
+    usize::try_from(offset).map_err(|_| format!("{name} offset 0x{offset:X} exceeds usize"))
 }

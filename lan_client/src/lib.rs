@@ -1,5 +1,6 @@
-
 use std::{
+    cell::RefCell,
+    fmt,
     io,
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket},
     thread,
@@ -7,30 +8,93 @@ use std::{
 };
 
 use crate::lan_protocol::{
-    DISCOVERY_PORT, Response, SecureChannel, TCP_PORT, create_discovery_request,
-    decode_read_results, verify_discovery_offer,
+    DISCOVERY_PORT, SecureChannel, TCP_PORT, create_discovery_request, decode_read_results,
+    verify_discovery_offer,
 };
+use crate::memory::PhysicalReader;
+use crate::session::SessionState;
+use crate::windows::process::ProcessSelector;
 
-pub use crate::lan_protocol::{
-    MAX_SCATTER_READS, MAX_TOTAL_READ_SIZE, PreparedRead, ReadSpan, ReadTarget,
-};
+pub use crate::lan_protocol::{MAX_SCATTER_READS, MAX_TOTAL_READ_SIZE, ReadSpan, ServerInfo};
+pub use crate::session::ResolvedProcess;
+pub use crate::windows::loader::ModuleInfo;
+pub use crate::windows::process::ProcessInfo;
 
+pub mod cli;
 pub mod lan_protocol;
+pub mod output;
+
+mod memory;
+mod offsets;
+mod session;
+mod windows;
 
 const DISCOVERY_ROUND: Duration = Duration::from_secs(1);
 const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
 const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PROCESS_NAME_SIZE: usize = 260;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 const RETRY_PAUSE: Duration = Duration::from_millis(400);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadTarget {
+    Kernel,
+    ProcessName(String),
+    ProcessPid(u32),
+}
+
+impl ReadTarget {
+    pub fn process_name(name: impl Into<String>) -> Result<Self, String> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err("process name cannot be empty".to_string());
+        }
+        if name.len() > MAX_PROCESS_NAME_SIZE {
+            return Err(format!(
+                "process name exceeds {MAX_PROCESS_NAME_SIZE} UTF-8 bytes"
+            ));
+        }
+        Ok(Self::ProcessName(name))
+    }
+
+    pub fn process_pid(pid: u32) -> Result<Self, String> {
+        if pid == 0 {
+            return Err("process PID cannot be zero".to_string());
+        }
+        Ok(Self::ProcessPid(pid))
+    }
+
+    fn selector(&self) -> Option<ProcessSelector> {
+        match self {
+            Self::Kernel => None,
+            Self::ProcessName(name) => Some(ProcessSelector::Name(name.clone())),
+            Self::ProcessPid(pid) => Some(ProcessSelector::Pid(*pid)),
+        }
+    }
+}
+
+impl fmt::Display for ReadTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kernel => formatter.write_str("kernel"),
+            Self::ProcessName(name) => write!(formatter, "process:{name}"),
+            Self::ProcessPid(pid) => write!(formatter, "pid:{pid}"),
+        }
+    }
+}
+
 pub struct MemoryClient {
-    channel: SecureChannel,
+    transport: RefCell<Transport>,
     peer: SocketAddr,
+    info: ServerInfo,
+    state: SessionState,
+}
 
+struct Transport {
+    channel: SecureChannel,
     socket: TcpStream,
-
     poisoned: Option<String>,
 }
 
@@ -53,19 +117,28 @@ impl MemoryClient {
     }
 
     fn adopt(stream: TcpStream, peer: SocketAddr) -> Result<Self, String> {
-
         let socket = stream
             .try_clone()
             .map_err(|error| format!("duplicate socket handle for {peer}: {error}"))?;
-        let channel = SecureChannel::connect(stream)?;
+        let mut channel = SecureChannel::connect(stream)?;
+        socket
+            .set_read_timeout(Some(DEFAULT_REQUEST_TIMEOUT))
+            .map_err(|error| format!("set read timeout: {error}"))?;
+        socket
+            .set_write_timeout(Some(DEFAULT_REQUEST_TIMEOUT))
+            .map_err(|error| format!("set write timeout: {error}"))?;
+        let info = channel.receive_info()?;
+        let state = SessionState::new(info)?;
         let client = Self {
-            channel,
+            transport: RefCell::new(Transport {
+                channel,
+                socket,
+                poisoned: None,
+            }),
             peer,
-            socket,
-            poisoned: None,
+            info,
+            state,
         };
-
-        client.set_request_timeout(Some(DEFAULT_REQUEST_TIMEOUT))?;
         Ok(client)
     }
 
@@ -119,48 +192,47 @@ impl MemoryClient {
         self.peer
     }
 
+    pub fn info(&self) -> ServerInfo {
+        self.info
+    }
+
     pub fn set_request_timeout(&self, timeout: Option<Duration>) -> Result<(), String> {
-        self.socket
+        let transport = self.transport.borrow();
+        transport
+            .socket
             .set_read_timeout(timeout)
             .map_err(|error| format!("set read timeout: {error}"))?;
-        self.socket
+        transport
+            .socket
             .set_write_timeout(timeout)
             .map_err(|error| format!("set write timeout: {error}"))
     }
 
-    pub fn poison_reason(&self) -> Option<&str> {
-        self.poisoned.as_deref()
+    pub fn poison_reason(&self) -> Option<String> {
+        self.transport.borrow().poisoned.clone()
     }
 
     pub fn is_usable(&self) -> bool {
-        self.poisoned.is_none()
+        self.transport.borrow().poisoned.is_none()
     }
 
-    fn guard<T>(&mut self, outcome: Result<T, String>) -> Result<T, String> {
-        if let Err(error) = &outcome
-            && self.poisoned.is_none()
-        {
-            self.poisoned = Some(error.clone());
-        }
-        outcome
+    pub fn read_physical(&mut self, address: u64, size: usize) -> Result<Vec<u8>, String> {
+        let span = ReadSpan::new(address, size)?;
+        let mut results = self.transport.borrow_mut().read_physical(&[span])?;
+        results
+            .pop()
+            .ok_or_else(|| "server returned no result for physical read".to_string())
     }
 
-    fn check_usable(&self) -> Result<(), String> {
-        match &self.poisoned {
-            Some(reason) => Err(format!(
-                "connection to {} is no longer usable ({reason}); reconnect",
-                self.peer
-            )),
-            None => Ok(()),
-        }
-    }
-
-    pub fn command(&mut self, args: &[String]) -> Result<Response, String> {
-        self.check_usable()?;
-        let sent = self.channel.send_request(args);
-        self.guard(sent)?;
-        let received = self.channel.receive_response();
-        self.guard(received)
+    pub fn read_physical_scatter(
+        &mut self,
+        spans: &[(u64, usize)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let read_spans = spans
+            .iter()
+            .map(|&(address, size)| ReadSpan::new(address, size))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.transport.borrow_mut().read_physical(&read_spans)
     }
 
     pub fn read(
@@ -181,44 +253,23 @@ impl MemoryClient {
         target: &ReadTarget,
         spans: &[ReadSpan],
     ) -> Result<Vec<Vec<u8>>, String> {
-        let prepared = PreparedRead::new(target, spans)?;
-        self.read_prepared(&prepared)
+        let selector = target.selector();
+        self.state.read_scatter(
+            &TransportReader {
+                transport: &self.transport,
+            },
+            selector.as_ref(),
+            spans,
+        )
     }
 
-    pub fn read_prepared(&mut self, prepared: &PreparedRead) -> Result<Vec<Vec<u8>>, String> {
-        self.check_usable()?;
-        let sent = self.channel.send_prepared_read(prepared);
-        self.guard(sent)?;
-        let received = self.channel.receive_response();
-        let response = self.guard(received)?;
-
-        if !response.success {
-            return Err(response.message);
-        }
-        let results = decode_read_results(&response.data)?;
-        let expected_sizes = prepared.result_sizes();
-        if results.len() != expected_sizes.len() {
-            return Err(format!(
-                "server returned {} result(s) for {} span(s)",
-                results.len(),
-                expected_sizes.len()
-            ));
-        }
-        for (index, (result, expected)) in results.iter().zip(expected_sizes).enumerate() {
-            if result.len() != *expected as usize {
-                return Err(format!(
-                    "result {index} has {} byte(s), expected {}",
-                    result.len(),
-                    expected
-                ));
-            }
-        }
-        Ok(results)
-    }
-
-    pub fn read_prepared_timed(&mut self, prepared: &PreparedRead) -> Result<TimedRead, String> {
+    pub fn read_scatter_timed(
+        &mut self,
+        target: &ReadTarget,
+        spans: &[ReadSpan],
+    ) -> Result<TimedRead, String> {
         let started = Instant::now();
-        let buffers = self.read_prepared(prepared)?;
+        let buffers = self.read_scatter(target, spans)?;
         Ok(TimedRead {
             buffers,
             rtt: started.elapsed(),
@@ -234,12 +285,175 @@ impl MemoryClient {
         let bytes = self.read(target, address, 8)?;
         Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
     }
+
+    pub fn system_dtb(&mut self) -> Result<u64, String> {
+        self.state.system_dtb(&TransportReader {
+            transport: &self.transport,
+        })
+    }
+
+    pub fn list_processes(&mut self) -> Result<Vec<ProcessInfo>, String> {
+        self.state.discover_processes(&TransportReader {
+            transport: &self.transport,
+        })
+    }
+
+    pub fn inspect_system(&mut self) -> Result<ProcessInfo, String> {
+        let processes = self.list_processes()?;
+        processes
+            .into_iter()
+            .next()
+            .ok_or_else(|| "validated process list is empty".to_string())
+    }
+
+    pub fn resolve_process(
+        &mut self,
+        selector: &ProcessSelector,
+    ) -> Result<ResolvedProcess, String> {
+        self.state.resolve_process(
+            &TransportReader {
+                transport: &self.transport,
+            },
+            selector,
+        )
+    }
+
+    pub fn fix_cr3(&mut self, selector: &ProcessSelector) -> Result<ResolvedProcess, String> {
+        self.state.fix_cr3(
+            &TransportReader {
+                transport: &self.transport,
+            },
+            selector,
+        )
+    }
+
+    pub fn read_virtual_traced(
+        &mut self,
+        selector: Option<&ProcessSelector>,
+        va: u64,
+        size: usize,
+    ) -> Result<(String, Vec<u8>), String> {
+        self.state.read_virtual(
+            &TransportReader {
+                transport: &self.transport,
+            },
+            selector,
+            va,
+            size,
+            false,
+            false,
+        )
+    }
+
+    pub fn read_kernel_traced(&mut self, va: u64, size: usize) -> Result<(String, Vec<u8>), String> {
+        self.state.read_virtual(
+            &TransportReader {
+                transport: &self.transport,
+            },
+            None,
+            va,
+            size,
+            true,
+            false,
+        )
+    }
 }
 
 impl Drop for MemoryClient {
-
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        let _ = self.transport.borrow().socket.shutdown(Shutdown::Both);
+    }
+}
+
+struct TransportReader<'a> {
+    transport: &'a RefCell<Transport>,
+}
+
+impl PhysicalReader for TransportReader<'_> {
+    fn phys_read(&self, address: u64, size: usize) -> Result<Vec<u8>, String> {
+        let span = ReadSpan::new(address, size)?;
+        let mut results = self.transport.borrow_mut().read_physical(&[span])?;
+        results
+            .pop()
+            .ok_or_else(|| "server returned no result for physical read".to_string())
+    }
+
+    fn phys_read_scatter(&self, spans: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, String> {
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_spans = spans
+            .iter()
+            .map(|&(address, size)| ReadSpan::new(address, size))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.transport.borrow_mut().read_physical(&read_spans)
+    }
+}
+
+impl Transport {
+    fn guard<T>(&mut self, outcome: Result<T, String>) -> Result<T, String> {
+        if let Err(error) = &outcome
+            && self.poisoned.is_none()
+        {
+            self.poisoned = Some(error.clone());
+        }
+        outcome
+    }
+
+    fn check_usable(&self) -> Result<(), String> {
+        match &self.poisoned {
+            Some(reason) => Err(format!(
+                "connection is no longer usable ({reason}); reconnect"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn read_physical(&mut self, spans: &[ReadSpan]) -> Result<Vec<Vec<u8>>, String> {
+        self.check_usable()?;
+        let mut results = Vec::with_capacity(spans.len());
+        let mut start = 0usize;
+        while start < spans.len() {
+            let mut end = start;
+            let mut total = 0usize;
+            while end < spans.len() && end - start < MAX_SCATTER_READS {
+                let size = spans[end].size as usize;
+                if total + size > MAX_TOTAL_READ_SIZE {
+                    break;
+                }
+                total += size;
+                end += 1;
+            }
+
+            let batch = &spans[start..end];
+            let sent = self.channel.send_physical_read(batch);
+            self.guard(sent)?;
+            let received = self.channel.receive_response();
+            let response = self.guard(received)?;
+            if !response.success {
+                return Err(response.message);
+            }
+            let buffers = decode_read_results(&response.data)?;
+            if buffers.len() != batch.len() {
+                return Err(format!(
+                    "server returned {} result(s) for {} span(s)",
+                    buffers.len(),
+                    batch.len()
+                ));
+            }
+            for (index, (buffer, span)) in buffers.iter().zip(batch).enumerate() {
+                if buffer.len() != span.size as usize {
+                    return Err(format!(
+                        "result {index} has {} byte(s), expected {}",
+                        buffer.len(),
+                        span.size
+                    ));
+                }
+            }
+            results.extend(buffers);
+            start = end;
+        }
+        Ok(results)
     }
 }
 

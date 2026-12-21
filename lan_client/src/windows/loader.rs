@@ -1,8 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::{
-    driver::Ksld,
-    memory::{VirtualMemory, checked_field, is_user_address},
+    memory::{PhysicalReader, VirtualMemory, checked_field, is_user_address},
     offsets::Offsets,
 };
 
@@ -29,7 +28,7 @@ pub struct ModuleInfo {
 }
 
 pub fn enumerate_modules(
-    driver: &Ksld,
+    reader: &dyn PhysicalReader,
     process: &ProcessInfo,
     system_dtb: u64,
     ram_size: u64,
@@ -37,7 +36,7 @@ pub fn enumerate_modules(
     offsets: Offsets,
 ) -> Result<(u64, Vec<ModuleInfo>), String> {
     enumerate_modules_impl(
-        driver,
+        reader,
         process,
         system_dtb,
         ram_size,
@@ -48,7 +47,7 @@ pub fn enumerate_modules(
 }
 
 pub fn enumerate_modules_via_pfn(
-    driver: &Ksld,
+    reader: &dyn PhysicalReader,
     process: &ProcessInfo,
     system_dtb: u64,
     ram_size: u64,
@@ -56,7 +55,7 @@ pub fn enumerate_modules_via_pfn(
     offsets: Offsets,
 ) -> Result<(u64, Vec<ModuleInfo>), String> {
     enumerate_modules_impl(
-        driver,
+        reader,
         process,
         system_dtb,
         ram_size,
@@ -67,7 +66,7 @@ pub fn enumerate_modules_via_pfn(
 }
 
 fn enumerate_modules_impl(
-    driver: &Ksld,
+    reader: &dyn PhysicalReader,
     process: &ProcessInfo,
     system_dtb: u64,
     ram_size: u64,
@@ -99,7 +98,7 @@ fn enumerate_modules_impl(
     if !force_pfn {
         for &dtb in &candidates {
             direct_tried += 1;
-            match enumerate_with_dtb(driver, process.peb, &process.image_name, dtb, offsets) {
+            match enumerate_with_dtb(reader, process.peb, &process.image_name, dtb, offsets) {
                 Ok(modules) => {
                     println!("[+] target DTB validated from EPROCESS: 0x{dtb:X}");
                     return Ok((dtb, modules));
@@ -116,7 +115,7 @@ fn enumerate_modules_impl(
         );
     }
     let recovered = discover_dtb_candidates(
-        driver,
+        reader,
         system_dtb,
         ram_size,
         mm_get_virtual_for_physical,
@@ -144,7 +143,7 @@ fn enumerate_modules_impl(
         } else {
             recovered_tried += 1;
         }
-        match enumerate_with_dtb(driver, process.peb, &process.image_name, dtb, offsets) {
+        match enumerate_with_dtb(reader, process.peb, &process.image_name, dtb, offsets) {
             Ok(modules) => {
                 if from_eprocess {
                     println!(
@@ -179,13 +178,13 @@ fn enumerate_modules_impl(
 }
 
 fn enumerate_with_dtb(
-    driver: &Ksld,
+    reader: &dyn PhysicalReader,
     peb: u64,
     verify_module: &str,
     dtb: u64,
     offsets: Offsets,
 ) -> Result<Vec<ModuleInfo>, String> {
-    let first_memory = VirtualMemory::new(driver, dtb)?;
+    let first_memory = VirtualMemory::new(reader, dtb)?;
     let peb_data = first_memory
         .read(peb, PEB64_READ_SIZE)
         .map_err(|error| format!("PEB at 0x{peb:X}: {error}"))?;
@@ -227,7 +226,7 @@ fn enumerate_with_dtb(
         ));
     }
 
-    let second_memory = VirtualMemory::new(driver, dtb)?;
+    let second_memory = VirtualMemory::new(reader, dtb)?;
     let (raw_modules, unreadable_entries) =
         walk_ldr_module_graph(&first_memory, &second_memory, ldr, &ldr_data, offsets)?;
     let mut unavailable_strings = 0usize;
@@ -547,7 +546,6 @@ fn validate_main_module(
 
     match read_pe_metadata(memory, image_base) {
         Ok(_) => {
-
             if !name_available {
                 module.name = verify_module.to_string();
                 module.full_name.clone_from(&module.name);

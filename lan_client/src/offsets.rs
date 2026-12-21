@@ -1,5 +1,3 @@
-use std::mem;
-
 pub const WINDOWS_24H2_BUILD: u32 = 26_100;
 pub const WINDOWS_25H2_BUILD: u32 = 26_200;
 
@@ -34,13 +32,6 @@ pub struct Offsets {
     pub mmpfn_size: u64,
     pub mmpfn_pte_address: u64,
     pub mmpfn_page_location: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct OffsetProfile {
-    pub build: u32,
-    pub release: &'static str,
-    pub offsets: Offsets,
 }
 
 pub const OFFSETS_24H2: Offsets = Offsets {
@@ -107,51 +98,12 @@ pub const OFFSETS_25H2: Offsets = Offsets {
     mmpfn_page_location: 0x22,
 };
 
-pub const PROFILE_26100_X64: OffsetProfile = OffsetProfile {
-    build: WINDOWS_24H2_BUILD,
-    release: "24H2",
-    offsets: OFFSETS_24H2,
-};
-
-pub const PROFILE_26200_X64: OffsetProfile = OffsetProfile {
-    build: WINDOWS_25H2_BUILD,
-    release: "25H2",
-    offsets: OFFSETS_25H2,
-};
-
-#[repr(C)]
-struct RtlOsVersionInfoW {
-    size: u32,
-    major: u32,
-    minor: u32,
-    build: u32,
-    platform_id: u32,
-    service_pack: [u16; 128],
-}
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn RtlGetVersion(version: *mut RtlOsVersionInfoW) -> i32;
-}
-
-pub fn require_supported_build() -> Result<OffsetProfile, String> {
-    let mut version: RtlOsVersionInfoW = unsafe { mem::zeroed() };
-    version.size = mem::size_of::<RtlOsVersionInfoW>() as u32;
-    let status = unsafe { RtlGetVersion(&mut version) };
-    if status < 0 {
-        return Err(format!("RtlGetVersion failed with NTSTATUS 0x{status:08X}"));
-    }
-    if version.major != 10 {
-        return Err(format!(
-            "unsupported Windows version {}.{}.{}; expected Windows 11 x64 build {} or {}",
-            version.major, version.minor, version.build, WINDOWS_24H2_BUILD, WINDOWS_25H2_BUILD,
-        ));
-    }
-    match version.build {
-        WINDOWS_24H2_BUILD => Ok(PROFILE_26100_X64),
-        WINDOWS_25H2_BUILD => Ok(PROFILE_26200_X64),
+pub fn profile_for_build(build: u32) -> Result<Offsets, String> {
+    match build {
+        WINDOWS_24H2_BUILD => Ok(OFFSETS_24H2),
+        WINDOWS_25H2_BUILD => Ok(OFFSETS_25H2),
         build => Err(format!(
-            "unsupported Windows build {build}; supported x64 builds are {} (24H2) and {} (25H2)",
+            "unsupported target Windows build {build}; supported x64 builds are {} (24H2) and {} (25H2)",
             WINDOWS_24H2_BUILD, WINDOWS_25H2_BUILD
         )),
     }
